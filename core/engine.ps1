@@ -2,9 +2,11 @@
 param(
     [string]$Config = "",
     [string]$Domain = "youtube.com",
-    [switch]$Reset
+    [switch]$Reset,
+    [string]$Lang = "en"
 )
 
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'Continue'
 $script:LogFile = Join-Path $env:TEMP 'fix-dns.log'
 
@@ -19,7 +21,6 @@ function Write-Line {
 
 function Get-DnsAnswerSafe {
     param([string]$Fqdn, [string]$Via, [int]$TimeoutSec = 5)
-    
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     try {
         $r = Resolve-DnsName -Name $Fqdn -Type A -Server $Via -DnsOnly -ErrorAction Stop
@@ -32,31 +33,47 @@ function Get-DnsAnswerSafe {
     }
 }
 
-$privateRanges = @('^0\.', '^127\.', '^10\.', '^192\.168\.', '^172\.(1[6-9]|2[0-9]|3[01])\.', '^169\.254\.')
-function Test-PrivateOrFake { 
-    param([string]$addr)
-    foreach ($rx in $privateRanges) { if ($addr -match $rx) { return $true } }
-    return $false 
+# Формируем список доменов для проверки ЗАРАНЕЕ, вне функции
+$names = @()
+if ($Domain -eq 'youtube.com') {
+    $names = @(
+        'www.youtube.com', 'youtu.be', 'i.ytimg.com', 'ytimg.com', 'redirector.googlevideo.com',
+        'yt3.ggpht.com', 'yt4.ggpht.com', 'yt3.googleusercontent.com', 'googlevideo.com',
+        'jnn-pa.googleapis.com', 'wide-youtube.l.google.com', 'youtube-nocookie.com',
+        'youtube-ui.l.google.com', 'youtube.com', 'youtubeembeddedplayer.googleapis.com',
+        'youtubekids.com', 'youtubei.googleapis.com', 'yt-video-upload.l.google.com',
+        'ytimg.l.google.com', 'www.google.com', 'www.gstatic.com'
+    )
+} else {
+    $names = @($Domain)
+    # Проверяем, существует ли www-версия
+    $testWww = Get-DnsAnswerSafe -Fqdn "www.$Domain" -Via "8.8.8.8" -TimeoutSec 3
+    if ($testWww.Ok -and $testWww.Ips.Count -gt 0) {
+        $names += "www.$Domain"
+    }
 }
 
 function Test-DnsFull {
     param([string]$Dns)
-    $names = @("www.$Domain", $Domain)
-    if ($Domain -eq 'youtube.com') { $names += @('youtu.be','i.ytimg.com') }
-    
     $totalMs = 0
     $totalIps = 0
+    
+    # Берем глобальный массив $names
     foreach ($n in $names) {
         $ans = Get-DnsAnswerSafe -Fqdn $n -Via $Dns -TimeoutSec 5
         $totalMs += $ans.Ms
         if (-not $ans.Ok -or $ans.Ips.Count -eq 0) { 
             return [pscustomobject]@{ Ok = $false; Ms = $totalMs; Reason = "no answer for $n"; IpHits = $totalIps } 
         }
-        $real = @($ans.Ips | Where-Object { -not (Test-PrivateOrFake -addr $_) })
-        if ($real.Count -eq 0) { 
+        $badIps = @($ans.Ips | Where-Object { 
+            $_ -eq '0.0.0.0' -or $_ -eq '127.0.0.1' -or 
+            $_ -match '^10\.' -or $_ -match '^192\.168\.' -or 
+            $_ -match '^172\.(1[6-9]|2[0-9]|3[01])\.' -or $_ -match '^169\.254\.' 
+        })
+        if ($badIps.Count -eq $ans.Ips.Count -and $ans.Ips.Count -gt 0) { 
             return [pscustomobject]@{ Ok = $false; Ms = $totalMs; Reason = "fake IP for $n"; IpHits = $totalIps } 
         }
-        $totalIps += $real.Count
+        $totalIps += $ans.Ips.Count
     }
     return [pscustomobject]@{ Ok = $true; Ms = $totalMs; Reason = 'ok'; IpHits = $totalIps }
 }
@@ -66,10 +83,10 @@ if ($targets.Count -eq 0) { $targets = @(Get-NetIPConfiguration -ErrorAction Sil
 if ($targets.Count -eq 0) { Write-Line '[X] No active IPv4 adapters.' 'Red'; exit 1 }
 
 if ($Reset) {
-    foreach ($t in $targets) {
-        try { Set-DnsClientServerAddress -InterfaceIndex $t.InterfaceIndex -ResetServerAddresses -ErrorAction Stop; Write-Line ("  " + $t.InterfaceAlias + ": DHCP.") 'Green' } catch {}
+    foreach ($tgt in $targets) {
+        try { Set-DnsClientServerAddress -InterfaceIndex $tgt.InterfaceIndex -ResetServerAddresses -ErrorAction Stop; Write-Line ("  " + $tgt.InterfaceAlias + ": DHCP.") 'Green' } catch {}
     }
-    Clear-DnsClientCache; ipconfig /flushdns | Out-Null; Write-Line 'DNS cache flushed.' 'Green'; exit 0
+    Clear-DnsClientCache; ipconfig /flushdns | Out-Null; Write-Line '  Cache flushed.' 'Green'; exit 0
 }
 
 $isWin11 = $false
@@ -81,10 +98,7 @@ foreach ($line in $lines) {
     if ($line -match '^\s*([^,]+),([^,]+),([^,]+),([^,]+),?(.*)$') {
         $key = $matches[1].Trim()
         $allDns[$key] = @{ 
-            Title = $matches[2].Trim()
-            Primary = $matches[3].Trim()
-            Secondary = $matches[4].Trim()
-            Doh = $matches[5].Trim()
+            Title = $matches[2].Trim(); Primary = $matches[3].Trim(); Secondary = $matches[4].Trim(); Doh = $matches[5].Trim()
         }
     }
 }
@@ -92,7 +106,10 @@ foreach ($line in $lines) {
 $working = @()
 Write-Line ''
 Write-Line "  --- DNS Test for $Domain ---" 'Cyan'
+# Теперь $names.Count будет правильным
+Write-Line "  (Checking $($names.Count) domains)" 'DarkGray'
 Write-Line ''
+
 foreach ($key in $allDns.Keys) {
     $cfg = $allDns[$key]
     Write-Host ('  {0,-20} {1,-15} ' -f $cfg.Title, $cfg.Primary) -NoNewline -ForegroundColor DarkGray
@@ -101,11 +118,11 @@ foreach ($key in $allDns.Keys) {
         Write-Host (' [OK] {0} ms' -f $r.Ms) -ForegroundColor Green
         $working += [pscustomobject]@{ Title = $cfg.Title; Primary = $cfg.Primary; Secondary = $cfg.Secondary; Doh = $cfg.Doh; Ms = $r.Ms }
     } else {
-        Write-Host ' [FAIL]' -ForegroundColor Red
+        Write-Host (' [FAIL: {0}]' -f $r.Reason) -ForegroundColor Red
     }
 }
 
-if ($working.Count -eq 0) { Write-Line '[X] No DNS resolved the domain.' 'Red'; exit 1 }
+if ($working.Count -eq 0) { Write-Line '[X] No DNS resolved all required domains.' 'Red'; exit 1 }
 $working = @($working | Sort-Object Ms)
 
 Write-Line ''
@@ -117,20 +134,28 @@ for ($i=0; $i -lt $top3.Count; $i++) {
 }
 
 Write-Host ''
-$choice = Read-Host "  Select DNS to apply [1-$($top3.Count)] (Enter = 1)"
+$choice = Read-Host "  Select DNS to apply [1-3] (4 = don't apply)"
 $idx = 1
 $parsed = 0
-if ([int]::TryParse($choice, [ref]$parsed)) { if ($parsed -ge 1 -and $parsed -le $top3.Count) { $idx = $parsed } }
+if ([int]::TryParse($choice, [ref]$parsed)) { 
+    if ($parsed -ge 1 -and $parsed -le $top3.Count) { $idx = $parsed } 
+    elseif ($parsed -eq 4) { $idx = 0 } 
+}
+
+if ($idx -eq 0) {
+    Write-Line '  >>> Skipping apply. Test only.' 'Yellow'
+    exit 0
+}
 
 $best = $top3[$idx - 1]
 Write-Line ("  >>> Applying: " + $best.Title + " (" + $best.Primary + ")") 'Cyan'
 
-foreach ($t in $targets) {
+foreach ($tgt in $targets) {
     try {
-        Set-DnsClientServerAddress -InterfaceIndex $t.InterfaceIndex -ServerAddresses @($best.Primary, $best.Secondary) -ErrorAction Stop
-        Write-Line ("  " + $t.InterfaceAlias + ": settings updated.") 'Green'
+        Set-DnsClientServerAddress -InterfaceIndex $tgt.InterfaceIndex -ServerAddresses @($best.Primary, $best.Secondary) -ErrorAction Stop
+        Write-Line ("  " + $tgt.InterfaceAlias + ": settings updated.") 'Green'
     } catch {
-        Write-Line ("  " + $t.InterfaceAlias + ": error.") 'Red'
+        Write-Line ("  " + $tgt.InterfaceAlias + ": error.") 'Red'
     }
 }
 
