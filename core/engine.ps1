@@ -9,6 +9,23 @@ param(
 $ErrorActionPreference = 'Continue'
 $script:LogFile = Join-Path $env:TEMP 'fix-dns.log'
 
+$csPath = Join-Path $PSScriptRoot "DnsEngine.cs"
+if (Test-Path $csPath) {
+    $csCode = Get-Content $csPath -Raw
+    if (-not ([System.Management.Automation.PSTypeName]'DNSFix.ConfigValidator').Type) {
+        Add-Type -TypeDefinition $csCode -Language CSharp -ErrorAction SilentlyContinue
+    }
+    
+    if ([System.Management.Automation.PSTypeName]'DNSFix.ConfigValidator'.Type) {
+        $valid = [DNSFix.ConfigValidator]::ValidateFile($Config)
+        if ($valid -ne "OK") {
+            Write-Host $valid -ForegroundColor Red
+            Write-Host "Config file is corrupted. Aborting." -ForegroundColor Red
+            exit 1
+        }
+    }
+}
+
 function Write-Line {
     param([string]$Text, [string]$Tone = 'Gray')
     try { Write-Host $Text -ForegroundColor $Tone } catch { Write-Host $Text }

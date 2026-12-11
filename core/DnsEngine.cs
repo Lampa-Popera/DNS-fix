@@ -1,27 +1,36 @@
 using System;
+using System.IO;
 using System.Net;
-using System.Diagnostics;
-using System.Threading.Tasks;
 
 namespace DNSFix
 {
-    public class DnsEngine
+    public class ConfigValidator
     {
-        public static long MeasurePing(string domain)
+        public static string ValidateFile(string filePath)
         {
-            var sw = Stopwatch.StartNew();
-            try
+            if (!File.Exists(filePath)) return "ERROR: Config file not found!";
+            
+            string[] lines = File.ReadAllLines(filePath);
+            int lineNum = 0;
+            foreach (string line in lines)
             {
-                var task = Dns.GetHostAddressesAsync(domain);
-                if (!task.Wait(5000)) return -1;
-                sw.Stop();
-                return sw.ElapsedMilliseconds;
+                lineNum++;
+                if (line.Trim() == "") continue;
+                
+                string[] parts = line.Split(',');
+                if (parts.Length < 4) return "ERROR: Line " + lineNum + " - missing parameters.";
+                
+                IPAddress ip;
+                if (!IPAddress.TryParse(parts[2].Trim(), out ip)) 
+                    return "ERROR: Line " + lineNum + " - invalid Primary IP: " + parts[2];
+                
+                if (parts[3].Trim() != "")
+                {
+                    if (!IPAddress.TryParse(parts[3].Trim(), out ip)) 
+                        return "ERROR: Line " + lineNum + " - invalid Secondary IP: " + parts[3];
+                }
             }
-            catch
-            {
-                sw.Stop();
-                return -1;
-            }
+            return "OK";
         }
     }
 }
