@@ -6,7 +6,6 @@ param(
     [string]$Lang = "en"
 )
 
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'Continue'
 $script:LogFile = Join-Path $env:TEMP 'fix-dns.log'
 
@@ -33,7 +32,6 @@ function Get-DnsAnswerSafe {
     }
 }
 
-# Формируем список доменов для проверки ЗАРАНЕЕ, вне функции
 $names = @()
 if ($Domain -eq 'youtube.com') {
     $names = @(
@@ -46,33 +44,20 @@ if ($Domain -eq 'youtube.com') {
     )
 } else {
     $names = @($Domain)
-    # Проверяем, существует ли www-версия
     $testWww = Get-DnsAnswerSafe -Fqdn "www.$Domain" -Via "8.8.8.8" -TimeoutSec 3
-    if ($testWww.Ok -and $testWww.Ips.Count -gt 0) {
-        $names += "www.$Domain"
-    }
+    if ($testWww.Ok -and $testWww.Ips.Count -gt 0) { $names += "www.$Domain" }
 }
 
 function Test-DnsFull {
     param([string]$Dns)
     $totalMs = 0
     $totalIps = 0
-    
-    # Берем глобальный массив $names
     foreach ($n in $names) {
         $ans = Get-DnsAnswerSafe -Fqdn $n -Via $Dns -TimeoutSec 5
         $totalMs += $ans.Ms
-        if (-not $ans.Ok -or $ans.Ips.Count -eq 0) { 
-            return [pscustomobject]@{ Ok = $false; Ms = $totalMs; Reason = "no answer for $n"; IpHits = $totalIps } 
-        }
-        $badIps = @($ans.Ips | Where-Object { 
-            $_ -eq '0.0.0.0' -or $_ -eq '127.0.0.1' -or 
-            $_ -match '^10\.' -or $_ -match '^192\.168\.' -or 
-            $_ -match '^172\.(1[6-9]|2[0-9]|3[01])\.' -or $_ -match '^169\.254\.' 
-        })
-        if ($badIps.Count -eq $ans.Ips.Count -and $ans.Ips.Count -gt 0) { 
-            return [pscustomobject]@{ Ok = $false; Ms = $totalMs; Reason = "fake IP for $n"; IpHits = $totalIps } 
-        }
+        if (-not $ans.Ok -or $ans.Ips.Count -eq 0) { return [pscustomobject]@{ Ok = $false; Ms = $totalMs; Reason = "no answer for $n"; IpHits = $totalIps } }
+        $badIps = @($ans.Ips | Where-Object { $_ -eq '0.0.0.0' -or $_ -eq '127.0.0.1' -or $_ -match '^10\.' -or $_ -match '^192\.168\.' -or $_ -match '^172\.(1[6-9]|2[0-9]|3[01])\.' -or $_ -match '^169\.254\.' })
+        if ($badIps.Count -eq $ans.Ips.Count -and $ans.Ips.Count -gt 0) { return [pscustomobject]@{ Ok = $false; Ms = $totalMs; Reason = "fake IP for $n"; IpHits = $totalIps } }
         $totalIps += $ans.Ips.Count
     }
     return [pscustomobject]@{ Ok = $true; Ms = $totalMs; Reason = 'ok'; IpHits = $totalIps }
@@ -97,17 +82,13 @@ $lines = Get-Content $Config
 foreach ($line in $lines) {
     if ($line -match '^\s*([^,]+),([^,]+),([^,]+),([^,]+),?(.*)$') {
         $key = $matches[1].Trim()
-        $allDns[$key] = @{ 
-            Title = $matches[2].Trim(); Primary = $matches[3].Trim(); Secondary = $matches[4].Trim(); Doh = $matches[5].Trim()
-        }
+        $allDns[$key] = @{ Title = $matches[2].Trim(); Primary = $matches[3].Trim(); Secondary = $matches[4].Trim(); Doh = $matches[5].Trim() }
     }
 }
 
 $working = @()
 Write-Line ''
 Write-Line "  --- DNS Test for $Domain ---" 'Cyan'
-# Теперь $names.Count будет правильным
-Write-Line "  (Checking $($names.Count) domains)" 'DarkGray'
 Write-Line ''
 
 foreach ($key in $allDns.Keys) {
@@ -137,15 +118,9 @@ Write-Host ''
 $choice = Read-Host "  Select DNS to apply [1-3] (4 = don't apply)"
 $idx = 1
 $parsed = 0
-if ([int]::TryParse($choice, [ref]$parsed)) { 
-    if ($parsed -ge 1 -and $parsed -le $top3.Count) { $idx = $parsed } 
-    elseif ($parsed -eq 4) { $idx = 0 } 
-}
+if ([int]::TryParse($choice, [ref]$parsed)) { if ($parsed -ge 1 -and $parsed -le $top3.Count) { $idx = $parsed } elseif ($parsed -eq 4) { $idx = 0 } }
 
-if ($idx -eq 0) {
-    Write-Line '  >>> Skipping apply. Test only.' 'Yellow'
-    exit 0
-}
+if ($idx -eq 0) { Write-Line '  >>> Skipping apply. Test only.' 'Yellow'; exit 0 }
 
 $best = $top3[$idx - 1]
 Write-Line ("  >>> Applying: " + $best.Title + " (" + $best.Primary + ")") 'Cyan'
